@@ -109,14 +109,30 @@ function App() {
   const toastTimer = useRef<number | null>(null);
   const filledWarningShown = useRef(false);
   const startedAt = useRef(Date.now());
+  const progressRef = useRef<Progress | null>(null);
+  const selectedIndexRef = useRef(0);
+  const directionRef = useRef<Direction>("Across");
+  const localRevision = useRef(0);
 
   const elapsedSeconds = progress
-    ? progress.completed_seconds ?? progress.elapsed_seconds + Math.floor((Date.now() - startedAt.current) / 1000)
+    ? Math.floor(currentElapsedMilliseconds() / 1000)
     : 0;
 
   useEffect(() => {
     fetchJson<{ games: Game[] }>("/api/games").then((data) => setGames(data.games));
   }, []);
+
+  useEffect(() => {
+    progressRef.current = progress;
+  }, [progress]);
+
+  useEffect(() => {
+    selectedIndexRef.current = selectedIndex;
+  }, [selectedIndex]);
+
+  useEffect(() => {
+    directionRef.current = direction;
+  }, [direction]);
 
   useEffect(() => {
     return () => {
@@ -214,44 +230,43 @@ function App() {
     setPuzzle(data.puzzle);
     setMetadata(data.metadata);
     setProgress(data.progress);
+    progressRef.current = data.progress;
     setCompletionNotice(null);
     setSelectedIndex(firstOpen);
+    selectedIndexRef.current = firstOpen;
     setDirection("Across");
+    directionRef.current = "Across";
     setActiveDate(date);
     startedAt.current = Date.now();
+    localRevision.current = 0;
     filledWarningShown.current = isFilled(data.puzzle, data.progress.guesses);
     setStatus(data.progress.completed ? "Puzzle completed." : "Type letters to solve.");
     setView("crossword");
     setLoading(false);
   }
 
-  function updateProgress(mutator: (current: Progress) => Progress, message = "") {
-    if (!puzzle || !progress || progress.completed) {
-      return;
-    }
-
-    const next = mutator(progress);
-    setProgress(next);
-    setStatus(message);
-    scheduleSave(next);
-  }
-
-  function scheduleSave(next: Progress) {
+  function scheduleSave(next: Progress, revision = localRevision.current) {
     if (!selectedGame || !activeDate) {
       return;
     }
-    if (saveTimer.current) {
-      window.clearTimeout(saveTimer.current);
-    }
+    clearPendingSave();
     saveTimer.current = window.setTimeout(() => {
-      saveProgress(next);
+      saveProgress(next, revision);
     }, 350);
   }
 
-  async function saveProgress(next: Progress) {
+  function clearPendingSave() {
+    if (saveTimer.current) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+  }
+
+  async function saveProgress(next: Progress, revision: number) {
     if (!selectedGame || !activeDate) {
       return;
     }
+    const elapsedAtRequest = currentElapsedSeconds();
     const response = await fetchJson<{ progress: Progress }>(
       `/api/crosswords/${selectedGame.key}/puzzles/${activeDate}/progress`,
       {
@@ -259,18 +274,22 @@ function App() {
         body: JSON.stringify({
           guesses: next.guesses,
           correctness: next.correctness,
-          elapsed_seconds: elapsedSeconds
+          elapsed_seconds: elapsedAtRequest
         })
       }
     );
+    if (revision !== localRevision.current) {
+      return;
+    }
     const wasCompleted = next.completed;
     const wasFilled = puzzle ? isFilled(puzzle, next.guesses) : false;
-    setProgress(response.progress);
+    applyServerProgress(response.progress, { replaceEntries: false, elapsedFloor: elapsedAtRequest });
     if (response.progress.completed) {
-      const message = `Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`;
+      const completedSeconds = response.progress.completed_seconds ?? elapsedAtRequest;
+      const message = `Puzzle completed in ${formatElapsed(completedSeconds)}.`;
       setStatus(message);
       if (!wasCompleted) {
-        showCompletionNotice(response.progress.completed_seconds ?? elapsedSeconds);
+        showCompletionNotice(completedSeconds);
       }
     } else if (wasFilled && !filledWarningShown.current) {
       filledWarningShown.current = true;
@@ -281,39 +300,63 @@ function App() {
   }
 
   function enterLetter(letter: string) {
-    if (!puzzle || !progress || progress.correctness[selectedIndex] === true) {
+    const currentProgress = progressRef.current;
+    const currentIndex = selectedIndexRef.current;
+    const currentDirection = directionRef.current;
+    if (!puzzle || !currentProgress || currentProgress.correctness[currentIndex] === true) {
       return;
     }
-    const guesses = [...progress.guesses];
-    const correctness = [...progress.correctness];
-    guesses[selectedIndex] = letter.toUpperCase();
-    correctness[selectedIndex] = null;
-    const nextIndex = nextEntryTarget(puzzle, selectedIndex, direction, correctness);
+    const guesses = [...currentProgress.guesses];
+    const correctness = [...currentProgress.correctness];
+    guesses[currentIndex] = letter.toUpperCase();
+    correctness[currentIndex] = null;
+    const nextIndex = nextEntryTarget(puzzle, currentIndex, currentDirection, correctness);
     setSelectedIndex(nextIndex.index);
+    selectedIndexRef.current = nextIndex.index;
     setDirection(nextIndex.direction);
-    updateProgress((current) => ({ ...current, guesses, correctness }), "");
+    directionRef.current = nextIndex.direction;
+    const nextProgress = { ...currentProgress, guesses, correctness };
+    progressRef.current = nextProgress;
+    setProgress(nextProgress);
+    setStatus("");
+    const revision = ++localRevision.current;
+    if (isFilled(puzzle, guesses)) {
+      clearPendingSave();
+      checkGuesses(guesses, currentProgress.completed, revision);
+    } else {
+      scheduleSave(nextProgress, revision);
+    }
   }
 
   function eraseLetter() {
-    if (!puzzle || !progress || progress.correctness[selectedIndex] === true) {
+    const currentProgress = progressRef.current;
+    const currentIndex = selectedIndexRef.current;
+    const currentDirection = directionRef.current;
+    if (!puzzle || !currentProgress || currentProgress.correctness[currentIndex] === true) {
       return;
     }
-    const guesses = [...progress.guesses];
-    const correctness = [...progress.correctness];
-    let index = selectedIndex;
+    const guesses = [...currentProgress.guesses];
+    const correctness = [...currentProgress.correctness];
+    let index = currentIndex;
     if (guesses[index]) {
       guesses[index] = "";
       correctness[index] = null;
     } else {
-      const previous = previousCellInClue(puzzle, selectedIndex, direction);
+      const previous = previousCellInClue(puzzle, currentIndex, currentDirection);
       if (previous !== null && correctness[previous] !== true) {
         index = previous;
         guesses[index] = "";
         correctness[index] = null;
         setSelectedIndex(index);
+        selectedIndexRef.current = index;
       }
     }
-    updateProgress((current) => ({ ...current, guesses, correctness }), "");
+    const nextProgress = { ...currentProgress, guesses, correctness };
+    progressRef.current = nextProgress;
+    setProgress(nextProgress);
+    setStatus("");
+    const revision = ++localRevision.current;
+    scheduleSave(nextProgress, revision);
   }
 
   function moveSelection(key: string) {
@@ -395,9 +438,20 @@ function App() {
   }
 
   async function checkPuzzle() {
+    const currentProgress = progressRef.current;
+    if (!currentProgress) {
+      return;
+    }
+    const revision = ++localRevision.current;
+    await checkGuesses(currentProgress.guesses, currentProgress.completed, revision);
+  }
+
+  async function checkGuesses(guesses: string[], wasCompleted: boolean, revision: number) {
     if (!selectedGame || !activeDate || !progress) {
       return;
     }
+    clearPendingSave();
+    const elapsedAtRequest = currentElapsedSeconds();
     const response = await fetchJson<{
       filled: number;
       total: number;
@@ -405,14 +459,18 @@ function App() {
       progress: Progress;
     }>(`/api/crosswords/${selectedGame.key}/puzzles/${activeDate}/check`, {
       method: "POST",
-      body: JSON.stringify({ guesses: progress.guesses, elapsed_seconds: elapsedSeconds })
+      body: JSON.stringify({ guesses, elapsed_seconds: elapsedAtRequest })
     });
-    setProgress(response.progress);
+    if (revision !== localRevision.current) {
+      return;
+    }
+    applyServerProgress(response.progress, { replaceEntries: true, elapsedFloor: elapsedAtRequest });
     if (response.progress.completed) {
-      const message = `Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`;
+      const completedSeconds = response.progress.completed_seconds ?? elapsedAtRequest;
+      const message = `Puzzle completed in ${formatElapsed(completedSeconds)}.`;
       setStatus(message);
-      if (!progress.completed) {
-        showCompletionNotice(response.progress.completed_seconds ?? elapsedSeconds);
+      if (!wasCompleted) {
+        showCompletionNotice(completedSeconds);
       }
     } else if (response.filled === 0) {
       setStatus("Nothing to check yet.");
@@ -436,10 +494,11 @@ function App() {
       `/api/crosswords/${selectedGame.key}/puzzles/${activeDate}/reveal`,
       {
         method: "POST",
-        body: JSON.stringify({ guesses: progress.guesses, elapsed_seconds: elapsedSeconds })
+        body: JSON.stringify({ guesses: progress.guesses, elapsed_seconds: currentElapsedSeconds() })
       }
     );
-    setProgress(response.progress);
+    localRevision.current += 1;
+    applyServerProgress(response.progress, { replaceEntries: true });
     setStatus("Puzzle revealed.");
   }
 
@@ -451,13 +510,66 @@ function App() {
       `/api/crosswords/${selectedGame.key}/puzzles/${activeDate}/progress`,
       { method: "DELETE" }
     );
-    setProgress(response.progress);
+    localRevision.current += 1;
+    applyServerProgress(response.progress, { replaceEntries: true, elapsedFloor: 0 });
     setSelectedIndex(puzzle.cells.find((cell) => !cell.is_block)?.index ?? 0);
+    selectedIndexRef.current = puzzle.cells.find((cell) => !cell.is_block)?.index ?? 0;
     setDirection("Across");
+    directionRef.current = "Across";
     startedAt.current = Date.now();
     filledWarningShown.current = false;
     setCompletionNotice(null);
     setStatus("Puzzle cleared.");
+  }
+
+  function applyServerProgress(
+    serverProgress: Progress,
+    options: { replaceEntries?: boolean; elapsedFloor?: number } = {},
+  ) {
+    const currentProgress = progressRef.current;
+    const replaceEntries = options.replaceEntries ?? true;
+    const currentElapsedMs = currentElapsedMilliseconds();
+    const serverElapsedMs = serverProgress.completed
+      ? (serverProgress.completed_seconds ?? serverProgress.elapsed_seconds) * 1000
+      : serverProgress.elapsed_seconds * 1000;
+    const elapsedFloorMs = (options.elapsedFloor ?? 0) * 1000;
+    const nextElapsedMs = Math.max(serverElapsedMs, elapsedFloorMs, currentElapsedMs);
+    const nextElapsedSeconds = Math.floor(nextElapsedMs / 1000);
+    const nextElapsedRemainderMs = nextElapsedMs - nextElapsedSeconds * 1000;
+    const adjustedProgress = serverProgress.completed
+      ? serverProgress
+      : {
+          ...serverProgress,
+          elapsed_seconds: nextElapsedSeconds,
+        };
+    const nextProgress =
+      replaceEntries || !currentProgress
+        ? adjustedProgress
+        : {
+            ...adjustedProgress,
+            guesses: currentProgress.guesses,
+            correctness: currentProgress.correctness,
+          };
+    progressRef.current = nextProgress;
+    setProgress(nextProgress);
+    if (!serverProgress.completed) {
+      startedAt.current = Date.now() - nextElapsedRemainderMs;
+    }
+  }
+
+  function currentElapsedSeconds() {
+    return Math.floor(currentElapsedMilliseconds() / 1000);
+  }
+
+  function currentElapsedMilliseconds() {
+    const currentProgress = progressRef.current;
+    if (!currentProgress) {
+      return 0;
+    }
+    if (currentProgress.completed_seconds !== null) {
+      return currentProgress.completed_seconds * 1000;
+    }
+    return currentProgress.elapsed_seconds * 1000 + Date.now() - startedAt.current;
   }
 
   function showCompletionNotice(elapsedSeconds: number) {
