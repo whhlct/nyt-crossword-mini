@@ -3,13 +3,20 @@ import { createRoot } from "react-dom/client";
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CircleHelp,
   Eraser,
   Eye,
   Grid3X3,
   Home,
-  RotateCcw
+  LifeBuoy,
+  List,
+  Pause,
+  PenLine,
+  RotateCcw,
+  Settings
 } from "lucide-react";
 import "./styles.css";
 
@@ -53,6 +60,12 @@ type Puzzle = {
   clues: Clue[];
 };
 
+type PuzzleMetadata = {
+  title: string;
+  publication_date: string;
+  constructors: string[];
+};
+
 type Progress = {
   guesses: string[];
   correctness: Array<boolean | null>;
@@ -61,9 +74,19 @@ type Progress = {
   completed_seconds: number | null;
 };
 
+type Toast = {
+  id: number;
+  tone: "warning";
+  title: string;
+  message: string;
+};
+
+type CompletionNotice = {
+  elapsedSeconds: number;
+};
+
 const PAGE_SIZE = 30;
 const CROSSWORD_TYPES = new Set(["mini", "midi", "crossword"]);
-const KEYBOARD_ROWS = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
 
 function App() {
   const [view, setView] = useState<View>("games");
@@ -73,13 +96,18 @@ function App() {
   const [puzzlePage, setPuzzlePage] = useState(1);
   const [puzzleTotal, setPuzzleTotal] = useState(0);
   const [activeDate, setActiveDate] = useState("");
+  const [metadata, setMetadata] = useState<PuzzleMetadata | null>(null);
   const [puzzle, setPuzzle] = useState<Puzzle | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [direction, setDirection] = useState<Direction>("Across");
   const [status, setStatus] = useState("");
+  const [toast, setToast] = useState<Toast | null>(null);
+  const [completionNotice, setCompletionNotice] = useState<CompletionNotice | null>(null);
   const [loading, setLoading] = useState(false);
   const saveTimer = useRef<number | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const filledWarningShown = useRef(false);
   const startedAt = useRef(Date.now());
 
   const elapsedSeconds = progress
@@ -88,6 +116,14 @@ function App() {
 
   useEffect(() => {
     fetchJson<{ games: Game[] }>("/api/games").then((data) => setGames(data.games));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) {
+        window.clearTimeout(toastTimer.current);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -170,16 +206,20 @@ function App() {
     }
     setLoading(true);
     const data = await fetchJson<{
+      metadata: PuzzleMetadata;
       puzzle: Puzzle;
       progress: Progress;
     }>(`/api/crosswords/${selectedGame.key}/puzzles/${date}`);
     const firstOpen = data.puzzle.cells.find((cell) => !cell.is_block)?.index ?? 0;
     setPuzzle(data.puzzle);
+    setMetadata(data.metadata);
     setProgress(data.progress);
+    setCompletionNotice(null);
     setSelectedIndex(firstOpen);
     setDirection("Across");
     setActiveDate(date);
     startedAt.current = Date.now();
+    filledWarningShown.current = isFilled(data.puzzle, data.progress.guesses);
     setStatus(data.progress.completed ? "Puzzle completed." : "Type letters to solve.");
     setView("crossword");
     setLoading(false);
@@ -223,9 +263,20 @@ function App() {
         })
       }
     );
+    const wasCompleted = next.completed;
+    const wasFilled = puzzle ? isFilled(puzzle, next.guesses) : false;
     setProgress(response.progress);
     if (response.progress.completed) {
-      setStatus(`Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`);
+      const message = `Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`;
+      setStatus(message);
+      if (!wasCompleted) {
+        showCompletionNotice(response.progress.completed_seconds ?? elapsedSeconds);
+      }
+    } else if (wasFilled && !filledWarningShown.current) {
+      filledWarningShown.current = true;
+      const message = "Some letters are incorrect.";
+      setStatus(message);
+      showToast("warning", "Puzzle filled", message);
     }
   }
 
@@ -329,6 +380,20 @@ function App() {
     setSelectedIndex(next.cells[0]);
   }
 
+  function selectPreviousClue() {
+    if (!puzzle) {
+      return;
+    }
+    const clueIds = puzzle.clues.filter((clue) => clue.direction === direction).map((clue) => clue.index);
+    if (!clueIds.length) {
+      return;
+    }
+    const current = currentClue;
+    const currentPosition = current ? clueIds.indexOf(current.index) : 0;
+    const previous = puzzle.clues[clueIds[(currentPosition - 1 + clueIds.length) % clueIds.length]];
+    setSelectedIndex(previous.cells[0]);
+  }
+
   async function checkPuzzle() {
     if (!selectedGame || !activeDate || !progress) {
       return;
@@ -344,13 +409,22 @@ function App() {
     });
     setProgress(response.progress);
     if (response.progress.completed) {
-      setStatus(`Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`);
+      const message = `Puzzle completed in ${formatElapsed(response.progress.completed_seconds ?? elapsedSeconds)}.`;
+      setStatus(message);
+      if (!progress.completed) {
+        showCompletionNotice(response.progress.completed_seconds ?? elapsedSeconds);
+      }
     } else if (response.filled === 0) {
       setStatus("Nothing to check yet.");
     } else if (response.wrong === 0) {
       setStatus("All filled letters are correct so far.");
     } else {
-      setStatus(`${response.wrong} filled letter${response.wrong === 1 ? "" : "s"} incorrect.`);
+      const message = `${response.wrong} filled letter${response.wrong === 1 ? "" : "s"} incorrect.`;
+      setStatus(message);
+      if (response.filled === response.total) {
+        filledWarningShown.current = true;
+        showToast("warning", "Puzzle filled", "Some letters are incorrect.");
+      }
     }
   }
 
@@ -381,21 +455,108 @@ function App() {
     setSelectedIndex(puzzle.cells.find((cell) => !cell.is_block)?.index ?? 0);
     setDirection("Across");
     startedAt.current = Date.now();
+    filledWarningShown.current = false;
+    setCompletionNotice(null);
     setStatus("Puzzle cleared.");
   }
 
+  function showCompletionNotice(elapsedSeconds: number) {
+    setCompletionNotice({ elapsedSeconds });
+  }
+
+  function showToast(tone: Toast["tone"], title: string, message: string) {
+    if (toastTimer.current) {
+      window.clearTimeout(toastTimer.current);
+    }
+    setToast({ id: Date.now(), tone, title, message });
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, 4200);
+  }
+
   return (
-    <main className="app-shell">
+    <main className={`app-shell ${view === "crossword" ? "crossword-shell" : ""}`}>
       <header className="topbar">
-        <button className="icon-button" onClick={() => setView("games")} aria-label="Games">
-          <Home size={20} />
-        </button>
-        <div>
-          <h1>{selectedGame?.title ?? "NYT Games"}</h1>
-          <p>{view === "crossword" ? activeDate : "Browser edition"}</p>
-        </div>
-        {view === "crossword" && <span className="timer">{formatElapsed(elapsedSeconds)}</span>}
+        {view === "crossword" ? (
+          <>
+            <div className="desktop-masthead">
+              <div>
+                <h1>
+                  {displayPuzzleTitle(selectedGame?.key, metadata?.title)}
+                  <span>{formatLongDate(metadata?.publication_date ?? activeDate)}</span>
+                </h1>
+                <p>{formatByline(metadata?.constructors, selectedGame?.key)}</p>
+              </div>
+            </div>
+            <div className="mobile-playbar">
+              <button className="toolbar-button" onClick={() => setView("puzzles")} aria-label="Puzzle menu">
+                <ChevronDown size={38} />
+              </button>
+              <span className="toolbar-timer">
+                {formatElapsed(elapsedSeconds)}
+              </span>
+              <div className="toolbar-actions">
+                <button className="toolbar-button blue" aria-label="Clue list">
+                  <List size={34} />
+                </button>
+                <button className="toolbar-button blue" aria-label="Rebus">
+                  <PenLine size={34} />
+                </button>
+                <button className="toolbar-button blue" aria-label="Puzzle help">
+                  <LifeBuoy size={34} />
+                </button>
+                <button className="toolbar-button blue" aria-label="Info">
+                  <span className="info-glyph">i</span>
+                </button>
+                <button className="toolbar-button blue" aria-label="Settings">
+                  <Settings size={36} />
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <button className="icon-button" onClick={() => setView("games")} aria-label="Games">
+              <Home size={20} />
+            </button>
+            <div>
+              <h1>{selectedGame?.title ?? "NYT Games"}</h1>
+              <p>Browser edition</p>
+            </div>
+          </>
+        )}
       </header>
+
+      {view === "crossword" && (
+        <div className="desktop-timerbar">
+          <div className="toolbar-cluster left">
+            <button className="desktop-back" onClick={() => setView("puzzles")}>
+              <ArrowLeft size={18} />
+              Back
+            </button>
+            <button className="desktop-tool" aria-label="Settings">
+              <Settings size={21} />
+            </button>
+          </div>
+          <div className="toolbar-cluster center">
+            <span>{formatElapsed(elapsedSeconds)}</span>
+            <Pause size={15} />
+          </div>
+          <div className="toolbar-cluster right">
+            <button onClick={toggleDirection}>Rebus</button>
+            <button onClick={clearPuzzle}>Clear</button>
+            <button onClick={revealPuzzle}>Reveal</button>
+            <button onClick={checkPuzzle}>Check</button>
+            <button className="desktop-tool" aria-label="Help">
+              <CircleHelp size={24} />
+            </button>
+            <button className="desktop-tool" aria-label="Write">
+              <PenLine size={20} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {view === "games" && (
         <section className="game-grid">
@@ -455,49 +616,62 @@ function App() {
 
       {view === "crossword" && puzzle && progress && (
         <section className="play-layout">
-          <div className="board-wrap">
-            <div
-              className="board"
-              style={{ gridTemplateColumns: `repeat(${puzzle.width}, minmax(30px, 1fr))` }}
-            >
-              {puzzle.cells.map((cell) => (
-                <button
-                  className={[
-                    "cell",
-                    cell.is_block ? "block" : "",
-                    activeCells.has(cell.index) ? "in-word" : "",
-                    selectedIndex === cell.index ? "selected" : "",
-                    progress.correctness[cell.index] === true ? "correct" : "",
-                    progress.correctness[cell.index] === false ? "incorrect" : ""
-                  ].join(" ")}
-                  key={cell.index}
-                  disabled={cell.is_block}
-                  onClick={() => {
-                    if (!cell.is_block) {
-                      if (selectedIndex === cell.index) {
-                        toggleDirection();
+          <div className="board-column">
+            <div className="current-clue">
+              <button aria-label="Previous clue" onClick={selectPreviousClue}>
+                <ChevronLeft size={30} />
+              </button>
+              <strong>{currentClue ? `${currentClue.label}${directionInitial(currentClue.direction)}` : ""}</strong>
+              <span>{currentClue?.text}</span>
+              <button aria-label="Next clue" onClick={selectNextClue}>
+                <ChevronRight size={30} />
+              </button>
+            </div>
+            <div className="board-wrap">
+              <div
+                className="board"
+                style={{
+                  gridTemplateColumns: `repeat(${puzzle.width}, minmax(0, 1fr))`,
+                  gridTemplateRows: `repeat(${puzzle.height}, minmax(0, 1fr))`,
+                  ["--cell-label-size" as string]: puzzle.width > 10 ? "0.68rem" : "1.75rem",
+                  ["--cell-letter-size" as string]: puzzle.width > 10 ? "1.45rem" : "3.8rem"
+                }}
+              >
+                {puzzle.cells.map((cell) => (
+                  <button
+                    className={[
+                      "cell",
+                      cell.is_block ? "block" : "",
+                      activeCells.has(cell.index) ? "in-word" : "",
+                      selectedIndex === cell.index ? "selected" : "",
+                      progress.correctness[cell.index] === true ? "correct" : "",
+                      progress.correctness[cell.index] === false ? "incorrect" : ""
+                    ].join(" ")}
+                    key={cell.index}
+                    disabled={cell.is_block}
+                    onClick={() => {
+                      if (!cell.is_block) {
+                        if (selectedIndex === cell.index) {
+                          toggleDirection();
+                        }
+                        setSelectedIndex(cell.index);
                       }
-                      setSelectedIndex(cell.index);
-                    }
-                  }}
-                  aria-label={cell.is_block ? "Block" : `Cell ${cell.label || cell.index + 1}`}
-                >
-                  {!cell.is_block && (
-                    <>
-                      <span className="cell-label">{cell.label}</span>
-                      <span className="cell-guess">{progress.guesses[cell.index]}</span>
-                    </>
-                  )}
-                </button>
-              ))}
+                    }}
+                    aria-label={cell.is_block ? "Block" : `Cell ${cell.label || cell.index + 1}`}
+                  >
+                    {!cell.is_block && (
+                      <>
+                        <span className="cell-label">{cell.label}</span>
+                        <span className="cell-guess">{progress.guesses[cell.index]}</span>
+                      </>
+                    )}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
           <aside className="clue-pane">
-            <div className="current-clue">
-              <strong>{currentClue ? `${currentClue.label} ${currentClue.direction}` : ""}</strong>
-              <span>{currentClue?.text}</span>
-            </div>
             <div className="actions">
               <button onClick={checkPuzzle}>
                 <Check size={18} />
@@ -536,27 +710,67 @@ function App() {
           </aside>
 
           <div className="mobile-keyboard">
-            {KEYBOARD_ROWS.map((row) => (
-              <div className="key-row" key={row}>
-                {row.split("").map((letter) => (
-                  <button key={letter} onClick={() => enterLetter(letter)}>
-                    {letter}
-                  </button>
-                ))}
-              </div>
-            ))}
-            <div className="key-row command-row">
+            <div className="key-row">
+              {"QWERTYUIOP".split("").map((letter) => (
+                <button key={letter} onClick={() => enterLetter(letter)}>
+                  {letter}
+                </button>
+              ))}
+            </div>
+            <div className="key-row middle-row">
+              {"ASDFGHJKL".split("").map((letter) => (
+                <button key={letter} onClick={() => enterLetter(letter)}>
+                  {letter}
+                </button>
+              ))}
+            </div>
+            <div className="key-row utility-row">
+              <button>More</button>
+              {"ZXCVBNM".split("").map((letter) => (
+                <button key={letter} onClick={() => enterLetter(letter)}>
+                  {letter}
+                </button>
+              ))}
               <button onClick={eraseLetter}>
                 <Eraser size={18} />
               </button>
-              <button onClick={toggleDirection}>{direction}</button>
-              <button onClick={selectNextClue}>Next</button>
+            </div>
+            <div className="key-row command-row">
+              <button>Rebus</button>
+              <button onClick={toggleDirection}>
+                <PenLine size={22} />
+              </button>
             </div>
           </div>
         </section>
       )}
 
-      <footer className="status-bar">{status || "Ready"}</footer>
+      {toast && (
+        <div className={`toast ${toast.tone}`} role="status" aria-live="polite">
+          <strong>{toast.title}</strong>
+          <span>{toast.message}</span>
+        </div>
+      )}
+
+      {completionNotice && (
+        <div className="completion-backdrop" role="dialog" aria-modal="true" aria-labelledby="completion-title">
+          <div className="completion-dialog">
+            <strong id="completion-title">Congratulations</strong>
+            <p>You finished a puzzle in</p>
+            <span className="completion-time">{formatElapsed(completionNotice.elapsedSeconds)}</span>
+            <button
+              onClick={() => {
+                setCompletionNotice(null);
+                setView("puzzles");
+              }}
+            >
+              Back to menu
+            </button>
+          </div>
+        </div>
+      )}
+
+      {view !== "crossword" && <footer className="status-bar">{status || "Ready"}</footer>}
     </main>
   );
 }
@@ -616,6 +830,10 @@ function previousCellInClue(puzzle: Puzzle, selectedIndex: number, direction: Di
   return position > 0 ? clue.cells[position - 1] : null;
 }
 
+function isFilled(puzzle: Puzzle, guesses: string[]) {
+  return puzzle.cells.every((cell) => cell.is_block || Boolean(guesses[cell.index]));
+}
+
 function formatElapsed(totalSeconds: number) {
   const seconds = Math.max(0, Math.floor(totalSeconds));
   const mins = Math.floor(seconds / 60);
@@ -623,6 +841,46 @@ function formatElapsed(totalSeconds: number) {
   const hours = Math.floor(mins / 60);
   const minutes = mins % 60;
   return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}` : `${minutes}:${String(secs).padStart(2, "0")}`;
+}
+
+function directionInitial(direction: Direction) {
+  return direction === "Across" ? "A" : "D";
+}
+
+function displayPuzzleTitle(puzzleType: string | undefined, fallback: string | undefined) {
+  if (puzzleType === "mini") {
+    return "The Mini";
+  }
+  if (puzzleType === "midi") {
+    return "The Midi";
+  }
+  if (puzzleType === "crossword") {
+    return "The Crossword";
+  }
+  return fallback ?? "Crossword";
+}
+
+function formatByline(constructors: string[] | undefined, puzzleType: string | undefined) {
+  if (!constructors?.length) {
+    return "";
+  }
+  if (puzzleType === "mini") {
+    return `By ${constructors.join(", ")}  •  Edited by Joel Fagliano`;
+  }
+  return `By ${constructors.join(", ")}`;
+}
+
+function formatLongDate(date: string) {
+  const parsed = new Date(`${date}T12:00:00`);
+  if (Number.isNaN(parsed.getTime())) {
+    return date;
+  }
+  return new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric"
+  }).format(parsed);
 }
 
 createRoot(document.getElementById("root")!).render(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -103,6 +104,7 @@ def create_app(progress_store: PuzzleProgressStore | None = None) -> FastAPI:
             "puzzle_type": puzzle_type,
             "title": CROSSWORD_PUZZLE_TITLES[puzzle_type],
             "date": puzzle_date,
+            "metadata": crossword_metadata(puzzle_path, puzzle_type, puzzle_date),
             "puzzle": serialize_puzzle(puzzle),
             "progress": serialize_progress(progress, len(puzzle.cells)),
         }
@@ -245,6 +247,25 @@ def serialize_puzzle(puzzle: Puzzle) -> dict[str, object]:
         "height": puzzle.height,
         "cells": [serialize_cell(cell) for cell in puzzle.cells],
         "clues": [serialize_clue(clue) for clue in puzzle.clues],
+    }
+
+
+def crossword_metadata(
+    puzzle_path: Path,
+    puzzle_type: str,
+    puzzle_date: str,
+) -> dict[str, object]:
+    with open(puzzle_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    constructors = raw.get("constructors") or []
+    if not isinstance(constructors, list):
+        constructors = []
+
+    return {
+        "title": CROSSWORD_PUZZLE_TITLES[puzzle_type],
+        "publication_date": raw.get("publicationDate") or puzzle_date,
+        "constructors": [str(name) for name in constructors],
     }
 
 
